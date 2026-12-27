@@ -8,12 +8,13 @@ import { GRAB_MAX_STRETCH, SUBSTEP, type ThreadPhysics } from './physics';
  *  - Mouse / pen hover: the pointer repels the thread (handled in the physics step).
  *  - Mouse / pen press within GRAB_RADIUS of the visible thread (and not on an
  *    interactive element): grab and pluck. `preventDefault` is called on that one
- *    pointerdown only, to stop text selection. A press that lands on a text glyph
- *    grabs only when it is right on the line's rest position (TEXT_GRAB_RADIUS of the
- *    target shape — the hovering cursor repels the drawn line, the rest line is where
- *    the eye aims), so text the thread runs beside or around (the hero name's glyph
- *    bodies, timeline copy, the case-study header) can still be selected, and shows
- *    the text cursor rather than the grab cursor.
+ *    pointerdown only, to stop text selection.
+ *  - Over a text glyph the thread yields to the text: the cursor does not repel it (so
+ *    the line stays where it is drawn, beside the text), and a press is never
+ *    default-prevented. Only a press right on the drawn line (TEXT_GRAB_RADIUS) can
+ *    become a grab, and only once it moves (TEXT_GRAB_SLOP) — so clicks, double-clicks
+ *    and drags that start on the text select it as usual (hero name, timeline copy,
+ *    case-study header), while dragging the line itself still plucks it.
  *  - Touch: passive listeners only. Points near the finger's path adopt part of the
  *    finger's velocity, so the thread can be flicked while the page keeps scrolling.
  */
@@ -23,8 +24,10 @@ export const DEFAULT_NO_GRAB_SELECTOR =
 
 /** Max distance (px) between the pointer and the thread to grab / show the grab cursor. */
 export const GRAB_RADIUS = 28;
-/** On a text glyph: max distance (px) from the thread's rest (target) line to grab. */
-export const TEXT_GRAB_RADIUS = 9;
+/** On a text glyph: max distance (px) from the drawn line to grab. */
+export const TEXT_GRAB_RADIUS = 5;
+/** On a text glyph the grab starts only after the pointer has moved this far (px). */
+const TEXT_GRAB_SLOP = 4;
 /** Reach of a finger (px either side of its path). */
 const TOUCH_RADIUS = 44;
 /** Pulled this far from its rest place, the thread slips out of the "fingers". */
@@ -89,6 +92,15 @@ export class ThreadInput {
   private readonly selector: string;
 
   private pointerPresent = false;
+  /** The (non-dragging) pointer is over a text glyph near the thread: no repel. */
+  private overText = false;
+  /** A press on text right on the line: becomes a grab once it moves (−1 = none). */
+  private pendingId = -1;
+  private pendingIndex = -1;
+  private pendingX = 0;
+  private pendingY = 0;
+  /** <html> user-select before a grab that started on text ('' = untouched). */
+  private savedUserSelect: string | null = null;
   private pointerX = 0;
   private pointerY = 0;
   private wasNear = false;
@@ -133,9 +145,11 @@ export class ThreadInput {
     if (on) {
       this.attach();
     } else {
+      this.pendingId = -1;
       this.release(false);
       this.detach();
       this.pointerPresent = false;
+      this.overText = false;
       this.wasNear = false;
       this.clearTouches();
       this.physics.repelOn = false;
@@ -163,7 +177,7 @@ export class ThreadInput {
       ph.grabY = this.dragY + scrollY;
       return;
     }
-    if (this.enabled && this.pointerPresent) {
+    if (this.enabled && this.pointerPresent && !this.overText) {
       ph.repelOn = true;
       ph.repelX = this.pointerX + scrollX;
       ph.repelY = this.pointerY + scrollY;
@@ -274,20 +288,20 @@ export class ThreadInput {
   }
 
   /**
-   * Thread point to grab for a press at (clientX, clientY), or −1. In clear space: within
-   * GRAB_RADIUS of the drawn line. On a text glyph: within TEXT_GRAB_RADIUS of the rest
-   * line only, so presses on the text itself select it.
+   * Thread point to grab for a press at (clientX, clientY), or −1: within GRAB_RADIUS of
+   * the drawn line in clear space, within TEXT_GRAB_RADIUS on a text glyph (`onText`).
    */
-  private grabIndex(clientX: number, clientY: number): number {
-    const x = clientX + window.scrollX;
-    const y = clientY + window.scrollY;
-    const index = this.hitTest(x, y, GRAB_RADIUS);
-    if (index < 0 || !this.onTextGlyph(clientX, clientY)) return index;
-    return this.hitTest(x, y, TEXT_GRAB_RADIUS, this.physics.target);
+  private grabIndex(clientX: number, clientY: number, onText: boolean): number {
+    return this.hitTest(
+      clientX + window.scrollX,
+      clientY + window.scrollY,
+      onText ? TEXT_GRAB_RADIUS : GRAB_RADIUS,
+    );
   }
 
-  /** Nearest visible point index of `P` within `maxDist` of (x, y) (document space), or −1. */
-  private hitTest(x: number, y: number, maxDist: number, P: Float32Array = this.host.rendered): number {
+  /** Nearest visible point index within `maxDist` of (x, y) (document space), or −1. */
+  private hitTest(x: number, y: number, maxDist: number): number {
+    const P = this.host.rendered;
     const last = (P.length >> 1) - 1;
     const s = Math.max(0, Math.min(last, this.host.visibleStart()));
     const e = Math.max(s, Math.min(last, this.host.visibleEnd()));
@@ -329,7 +343,10 @@ export class ThreadInput {
     const near = this.host.nearThread(x, y, this.host.repelRadius());
     if (near || this.wasNear || this.physics.repelEngaged) this.host.wake();
     this.wasNear = near;
-    const hovering = near && !this.blocked(target) && this.grabIndex(clientX, clientY) >= 0;
+    // Only near the thread does it matter whether the pointer is over text.
+    const onText = near && this.onTextGlyph(clientX, clientY);
+    this.overText = onText;
+    const hovering = near && !this.blocked(target) && this.grabIndex(clientX, clientY, onText) >= 0;
     this.setCursor(hovering ? 'grab' : '');
   }
 
@@ -375,6 +392,10 @@ export class ThreadInput {
       }
     }
     this.physics.endGrab(vx, vy);
+    if (this.savedUserSelect !== null) {
+      document.documentElement.style.userSelect = this.savedUserSelect;
+      this.savedUserSelect = null;
+    }
     if (this.moved > CLICK_SLOP) this.suppressClickUntil = performance.now() + CLICK_SUPPRESS_MS;
     this.setCursor('');
     this.host.wake();
@@ -459,26 +480,53 @@ export class ThreadInput {
     // Presses on the page scrollbars.
     if (e.clientX >= root.clientWidth || e.clientY >= root.clientHeight) return;
     if (!this.host.isReady() || this.blocked(e.target)) return;
-    const x = e.clientX + window.scrollX;
-    const y = e.clientY + window.scrollY;
-    const index = this.grabIndex(e.clientX, e.clientY);
+    const onText = this.onTextGlyph(e.clientX, e.clientY);
+    const index = this.grabIndex(e.clientX, e.clientY, onText);
+    this.pendingId = -1;
     if (index < 0) return;
-
+    if (onText) {
+      // Leave the press to the browser (caret, double-click, selection) unless it turns
+      // into a drag of the line itself.
+      this.pendingId = e.pointerId;
+      this.pendingIndex = index;
+      this.pendingX = e.clientX;
+      this.pendingY = e.clientY;
+      return;
+    }
     e.preventDefault();
+    this.beginDrag(e.pointerId, index, e.clientX, e.clientY, e.timeStamp);
+  };
+
+  private beginDrag(pointerId: number, index: number, clientX: number, clientY: number, t: number): void {
+    const x = clientX + window.scrollX;
+    const y = clientY + window.scrollY;
     this.dragging = true;
-    this.dragId = e.pointerId;
-    this.dragX = e.clientX;
-    this.dragY = e.clientY;
+    this.dragId = pointerId;
+    this.dragX = clientX;
+    this.dragY = clientY;
     this.lastDocX = x;
     this.lastDocY = y;
-    this.lastT = e.timeStamp;
+    this.lastT = t;
     this.vx = 0;
     this.vy = 0;
     this.moved = 0;
     this.physics.beginGrab(index, x, y);
     this.setCursor('grabbing');
     this.host.wake();
-  };
+  }
+
+  /** A pending press on text moved far enough: drop the started selection and grab. */
+  private commitPending(e: PointerEvent): void {
+    const index = this.pendingIndex;
+    this.pendingId = -1;
+    window.getSelection()?.removeAllRanges();
+    const root = document.documentElement.style;
+    this.savedUserSelect = root.userSelect;
+    root.userSelect = 'none';
+    this.beginDrag(e.pointerId, index, e.clientX, e.clientY, e.timeStamp);
+    // Count the slop already travelled so the release swallows the click as for any drag.
+    this.moved = Math.hypot(e.clientX - this.pendingX, e.clientY - this.pendingY);
+  }
 
   private readonly onPointerMove = (e: PointerEvent): void => {
     if (e.pointerType === 'touch') return;
@@ -491,10 +539,19 @@ export class ThreadInput {
       this.host.wake();
       return;
     }
+    if (e.pointerId === this.pendingId) {
+      if (!this.enabled || (e.buttons & 1) === 0) {
+        this.pendingId = -1;
+      } else if (Math.hypot(e.clientX - this.pendingX, e.clientY - this.pendingY) >= TEXT_GRAB_SLOP) {
+        this.commitPending(e);
+        return;
+      }
+    }
     this.updateHover(e.clientX, e.clientY, e.target);
   };
 
   private readonly onPointerUp = (e: PointerEvent): void => {
+    if (e.pointerId === this.pendingId) this.pendingId = -1;
     if (!this.dragging || e.pointerId !== this.dragId) return;
     // Measure the pause BEFORE folding the up-event in: a hand that stopped first carries no fling.
     const idle = e.timeStamp - this.lastT;
@@ -505,6 +562,7 @@ export class ThreadInput {
   };
 
   private readonly onPointerCancel = (e: PointerEvent): void => {
+    if (e.pointerId === this.pendingId) this.pendingId = -1;
     if (this.dragging && e.pointerId === this.dragId) this.release(false);
   };
 
@@ -512,14 +570,17 @@ export class ThreadInput {
     if (e.pointerType === 'touch' || e.relatedTarget !== null) return;
     // The pointer left the document.
     this.pointerPresent = false;
+    this.overText = false;
     this.wasNear = false;
     if (!this.dragging) this.setCursor('');
     this.host.wake();
   };
 
   private readonly onBlur = (): void => {
+    this.pendingId = -1;
     this.release(false);
     this.pointerPresent = false;
+    this.overText = false;
     this.wasNear = false;
     this.clearTouches();
     this.setCursor('');

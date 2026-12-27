@@ -91,11 +91,13 @@
 }
 
 /* ------------------------------------------------------------------ */
-/* Intro (verbatim from the spec)                                      */
+/* Intro (spec rules; timings tuned for LCP)                           */
 /* ------------------------------------------------------------------ */
 
-[data-intro-hide] { transition: opacity .7s cubic-bezier(.2,.7,.2,1); }
-html.intro [data-intro-hide] { opacity: 0; animation: intro-failsafe .5s ease 2s forwards; }
+/* Short reveal fade: Chrome times LCP at the end of the opacity transition, so every
+   100 ms here is 100 ms of LCP on a first visit. */
+[data-intro-hide] { transition: opacity .45s cubic-bezier(.2,.7,.2,1); }
+html.intro [data-intro-hide] { opacity: 0; animation: intro-failsafe .5s ease 1.5s forwards; }
 html.intro.intro-running [data-intro-hide] { animation: none; }
 @keyframes intro-failsafe { to { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { html.intro [data-intro-hide] { opacity: 1; animation: none; } }

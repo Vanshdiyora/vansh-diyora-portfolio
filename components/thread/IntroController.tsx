@@ -30,7 +30,11 @@ import type { ThreadDirector } from './director';
 const CAP_MS = 1400;
 /** Hard fail-safe: content is revealed this long after the controller takes over. */
 const FAILSAFE_MS = 5000;
-/** Hydrated late (slow device / network): skip the loader and show the page at once. */
+/**
+ * Hydrated late (slow device / network): skip the loader and show the page at once.
+ * Keep in step with the CSS fail-safe delay in globals.css (html.intro … 1.5s), which
+ * reveals the page if JS has not taken over by then.
+ */
 const LATE_START_MS = 1500;
 
 /** The displayed progress never runs faster than 0→1 in 0.5 s… */
@@ -369,7 +373,7 @@ class IntroSequence {
       this.overrideSet = false;
       engine.wake();
       this.enter('flow', now);
-      // The content fades in (CSS, 0.7 s) while the line flows into the name, so the
+      // The content fades in (CSS, 0.45 s) while the line flows into the name, so the
       // page is readable as early as possible.
       this.reveal();
     }
