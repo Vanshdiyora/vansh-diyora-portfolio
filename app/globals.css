@@ -1,0 +1,499 @@
+@import 'tailwindcss';
+
+/* `dark:` follows the theme attribute set by BOOT_SCRIPT / ThemeToggle, not the OS. */
+@custom-variant dark (&:where([data-theme='dark'], [data-theme='dark'] *));
+
+/* ------------------------------------------------------------------ */
+/* Design tokens                                                       */
+/* ------------------------------------------------------------------ */
+
+:root,
+[data-theme='dark'] {
+  --bg: #0d0e12;
+  --raised: #16181d;
+  --fg: #f1ece2;
+  --muted: #a59e92;
+  --line: rgb(241 236 226 / 0.14);
+  --accent: #ff6b3d;
+  --thread-core: #ff6b3d;
+  --thread-glow: #ff5a1f;
+  --thread-glow-strength: 1;
+  --thread-additive: 1;
+  color-scheme: dark;
+}
+
+[data-theme='light'] {
+  --bg: #f3eee4;
+  --raised: #fbf8f2;
+  --fg: #15161b;
+  --muted: #5c564d;
+  --line: rgb(21 22 27 / 0.14);
+  --accent: #b23a0e;
+  --thread-core: #e04812;
+  --thread-glow: #ff6b3d;
+  --thread-glow-strength: 0.55;
+  --thread-additive: 0;
+  color-scheme: light;
+}
+
+/* Fallback when no theme attribute is present (e.g. a document without the boot script). */
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) {
+    --bg: #f3eee4;
+    --raised: #fbf8f2;
+    --fg: #15161b;
+    --muted: #5c564d;
+    --line: rgb(21 22 27 / 0.14);
+    --accent: #b23a0e;
+    --thread-core: #e04812;
+    --thread-glow: #ff6b3d;
+    --thread-glow-strength: 0.55;
+    --thread-additive: 0;
+    color-scheme: light;
+  }
+}
+
+/* Layout tokens */
+:root {
+  --header-h: 4rem;
+  --header-total: calc(var(--header-h) + env(safe-area-inset-top, 0px));
+  --page-x: clamp(1.25rem, 5vw, 4rem);
+  --section-y: clamp(6rem, 13vw, 11rem);
+  /* Left gutter reserved for the thread on timeline rails (experience + education share it). */
+  --rail-gutter: 3rem;
+  --rail-x: 1rem;
+  --ease-out-soft: cubic-bezier(0.2, 0.7, 0.2, 1);
+  --z-thread: 0;
+}
+
+@media (min-width: 48rem) {
+  :root {
+    --rail-gutter: 5rem;
+    --rail-x: 1.5rem;
+  }
+}
+
+@media (min-width: 64rem) {
+  :root {
+    --header-h: 4.5rem;
+  }
+}
+
+@theme inline {
+  --color-bg: var(--bg);
+  --color-raised: var(--raised);
+  --color-fg: var(--fg);
+  --color-muted: var(--muted);
+  --color-line: var(--line);
+  --color-accent: var(--accent);
+  --font-display: var(--font-fraunces), ui-serif, Georgia, 'Times New Roman', serif;
+  --font-sans: var(--font-instrument), ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+}
+
+/* ------------------------------------------------------------------ */
+/* Intro (verbatim from the spec)                                      */
+/* ------------------------------------------------------------------ */
+
+[data-intro-hide] { transition: opacity .7s cubic-bezier(.2,.7,.2,1); }
+html.intro [data-intro-hide] { opacity: 0; animation: intro-failsafe .5s ease 2s forwards; }
+html.intro.intro-running [data-intro-hide] { animation: none; }
+@keyframes intro-failsafe { to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { html.intro [data-intro-hide] { opacity: 1; animation: none; } }
+
+/* ------------------------------------------------------------------ */
+/* Thread canvas                                                       */
+/* ------------------------------------------------------------------ */
+
+.thread-canvas {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: var(--z-thread);
+}
+
+html[data-thread-raised='true'] {
+  --z-thread: 45;
+}
+
+/* ------------------------------------------------------------------ */
+/* Base                                                                */
+/* ------------------------------------------------------------------ */
+
+@layer base {
+  html {
+    scrollbar-gutter: stable;
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+    background-color: var(--bg);
+    color: var(--fg);
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    html {
+      scroll-behavior: smooth;
+    }
+  }
+
+  /* Mobile navigation open → lock page scroll (no wheel/touch interception). */
+  html[data-nav-open] {
+    overflow: hidden;
+  }
+
+  body {
+    min-height: 100dvh;
+    background-color: var(--bg);
+    color: var(--fg);
+    font-family: var(--font-sans);
+    font-size: 1rem;
+    line-height: 1.6;
+    font-kerning: normal;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+    overflow-x: clip;
+    overflow-wrap: break-word;
+  }
+
+  ::selection {
+    background-color: var(--accent);
+    color: var(--bg);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 3px;
+  }
+
+  /* Skip-link / hash targets receive programmatic focus; they are not controls. */
+  main[tabindex='-1']:focus,
+  section[tabindex='-1']:focus {
+    outline: none;
+  }
+
+  [data-intro-hide] {
+    position: relative;
+    z-index: 1;
+  }
+
+  /*
+   * The sticky header must never hide what scrolling brings into view: hash targets,
+   * and controls that receive focus (Shift+Tab scrolls them to the top edge).
+   * scroll-padding shrinks the scrollport for both; controls get a little extra room
+   * so their focus ring clears the header too (WCAG 2.4.11).
+   */
+  html {
+    scroll-padding-top: var(--header-total);
+    scroll-padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  :where(a[href], button, input, select, textarea, summary, [tabindex]:not([tabindex='-1'])) {
+    scroll-margin-block: 1rem;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    text-wrap: balance;
+  }
+
+  p,
+  li,
+  dd {
+    text-wrap: pretty;
+    hyphens: auto;
+  }
+
+  a {
+    text-underline-offset: 0.22em;
+    text-decoration-thickness: 1px;
+  }
+
+  button {
+    cursor: pointer;
+  }
+
+  button:disabled {
+    cursor: not-allowed;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Custom utilities                                                    */
+/* ------------------------------------------------------------------ */
+
+/* Horizontal page padding that also clears notches in landscape. */
+@utility page-x {
+  padding-left: max(var(--page-x), env(safe-area-inset-left, 0px));
+  padding-right: max(var(--page-x), env(safe-area-inset-right, 0px));
+}
+
+/* Same, for pages with their own padding scale: set --safe-x per breakpoint. */
+@utility safe-x {
+  padding-left: max(var(--safe-x, 1.25rem), env(safe-area-inset-left, 0px));
+  padding-right: max(var(--safe-x, 1.25rem), env(safe-area-inset-right, 0px));
+}
+
+@utility section-y {
+  padding-block: var(--section-y);
+}
+
+/* Small uppercase labels (typography only — pair with text-muted / text-fg / text-accent). */
+@utility eyebrow {
+  font-size: 0.75rem;
+  line-height: 1.45;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+
+/* Long technical words ("Asynchronous", e-mail addresses) must never overflow. */
+@utility break-anywhere {
+  overflow-wrap: anywhere;
+}
+
+@layer utilities {
+  /* Fraunces italic lives in its own file (not preloaded); route italic display text to it. */
+  .font-display.italic,
+  .font-display :where(em, i, .italic) {
+    font-family: var(--font-fraunces-italic), var(--font-fraunces), ui-serif, Georgia, serif;
+    font-style: italic;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Components                                                          */
+/* ------------------------------------------------------------------ */
+
+@layer components {
+  /* A link whose hit area covers the nearest positioned ancestor (project cards). */
+  .stretched-link::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+  }
+
+  .stretched-link:focus-visible {
+    outline: none;
+  }
+
+  .stretched-link:focus-visible::after {
+    outline: 2px solid var(--accent);
+    outline-offset: 3px;
+  }
+
+  /* Animated hairline underline (transform only). */
+  .link-line {
+    position: relative;
+    text-decoration: none;
+  }
+
+  .link-line::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: -0.15em;
+    height: 1px;
+    background: currentColor;
+    transform: scaleX(0);
+    transform-origin: right center;
+    transition: transform 0.45s var(--ease-out-soft);
+  }
+
+  .link-line:focus-visible::after,
+  :focus-visible > .link-line::after,
+  [aria-current='page'] > .link-line::after {
+    transform: scaleX(1);
+    transform-origin: left center;
+  }
+
+  @media (hover: hover) {
+    .link-line:hover::after,
+    :hover > .link-line::after {
+      transform: scaleX(1);
+      transform-origin: left center;
+    }
+  }
+
+  /* ---------- Filter chips (projects) ---------- */
+  .filter-chip {
+    display: inline-flex;
+    min-height: 2.75rem;
+    align-items: center;
+    border: 1px solid var(--line);
+    border-radius: 9999px;
+    padding-inline: 1rem;
+    font-size: 0.875rem;
+    font-weight: 500;
+    line-height: 1.2;
+    color: var(--muted);
+  }
+
+  @media (hover: hover) {
+    .filter-chip:hover {
+      border-color: color-mix(in srgb, var(--fg) 55%, transparent);
+      color: var(--fg);
+    }
+  }
+
+  .filter-chip[aria-pressed='true'] {
+    border-color: var(--fg);
+    background-color: var(--fg);
+    color: var(--bg);
+  }
+
+  /* ---------- Theme toggle icons ---------- */
+  .theme-toggle .theme-icon {
+    grid-area: 1 / 1;
+    transition:
+      opacity 0.3s ease,
+      transform 0.6s var(--ease-out-soft);
+  }
+
+  [data-theme='light'] .theme-toggle .theme-icon-sun {
+    opacity: 0;
+    transform: rotate(-90deg) scale(0.6);
+  }
+
+  :root:not([data-theme='light']) .theme-toggle .theme-icon-moon {
+    opacity: 0;
+    transform: rotate(90deg) scale(0.6);
+  }
+
+  /* ---------- Skills: knot tiles ---------- */
+  html.js [data-skill-group] [data-skill-panel] {
+    opacity: 0;
+    visibility: hidden;
+    transform: translateY(0.5rem);
+    transition:
+      opacity 0.3s ease,
+      transform 0.45s var(--ease-out-soft),
+      visibility 0s linear 0.45s;
+  }
+
+  html.js [data-skill-group][data-open='true'] [data-skill-panel] {
+    opacity: 1;
+    visibility: visible;
+    transform: none;
+    transition:
+      opacity 0.35s ease 0.05s,
+      transform 0.5s var(--ease-out-soft),
+      visibility 0s;
+  }
+
+  [data-skill-group] .skill-numeral {
+    transition: opacity 0.3s ease;
+  }
+
+  html:not(.js) [data-skill-group] .skill-numeral,
+  [data-skill-group][data-open='true'] .skill-numeral {
+    opacity: 0;
+  }
+
+  /* ---------- Timeline rail (experience + education) ---------- */
+  .rail {
+    position: relative;
+  }
+
+  .rail::before {
+    content: '';
+    position: absolute;
+    left: var(--rail-x);
+    top: 0.75rem;
+    bottom: 0.75rem;
+    width: 1px;
+    background: var(--line);
+    transform: translateX(-50%);
+  }
+
+  .rail-item {
+    position: relative;
+    padding-left: var(--rail-gutter);
+  }
+
+  .rail-marker {
+    position: absolute;
+    left: var(--rail-x);
+    top: 0.5rem;
+    width: 0.75rem;
+    height: 0.75rem;
+    border-radius: 9999px;
+    border: 1.5px solid var(--fg);
+    background: var(--bg);
+    transform: translateX(-50%);
+  }
+
+  .rail-marker[data-current='true'] {
+    border-color: var(--accent);
+    background: var(--accent);
+  }
+
+  /* Lines the dot up with a small label (education blocks; every block from md up). */
+  .rail-marker[data-align='label'] {
+    top: 0.2rem;
+  }
+
+  @media (min-width: 48rem) {
+    .rail-marker {
+      top: 0.2rem;
+    }
+  }
+
+  /* ---------- Project cards ---------- */
+  [data-card-body][data-animate='true'] {
+    animation: card-in 0.5s ease both;
+  }
+}
+
+@keyframes card-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Progressive enhancement                                             */
+/* ------------------------------------------------------------------ */
+
+/* Without JS: no interactive-only UI; every skill panel is visible (default styles above). */
+html:not(.js) [data-filter],
+html:not(.js) [data-js-only] {
+  display: none !important;
+}
+
+html.js [data-no-js-only] {
+  display: none !important;
+}
+
+/* Thread slots are meaningless without the canvas. */
+html:not(.js) [data-thread='knot'],
+html:not(.js) [data-thread='about-symbol'],
+html:not(.js) [data-thread='signature'] {
+  display: none;
+}
+
+html:not(.js) [data-thread='rail'] {
+  border-top: 1px solid var(--line);
+}
+
+/* ------------------------------------------------------------------ */
+/* Reduced motion: nothing moves; opacity fades only.                  */
+/* ------------------------------------------------------------------ */
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-property: opacity, visibility !important;
+    scroll-behavior: auto !important;
+  }
+}
