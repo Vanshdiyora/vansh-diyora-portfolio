@@ -100,8 +100,11 @@ export async function drawnPixelsIn(
       if (!canvas || !ctx || canvas.width === 0 || canvas.height === 0) return -1;
       const sx = canvas.width / canvas.clientWidth;
       const sy = canvas.height / canvas.clientHeight;
-      const x0 = Math.max(0, Math.floor(rect.x * sx));
-      const y0 = Math.max(0, Math.floor(rect.y * sy));
+      // The canvas scrolls with the page and is taller than the viewport: map the
+      // viewport rect through its current position.
+      const box = canvas.getBoundingClientRect();
+      const x0 = Math.max(0, Math.floor((rect.x - box.left) * sx));
+      const y0 = Math.max(0, Math.floor((rect.y - box.top) * sy));
       const w = Math.min(canvas.width - x0, Math.ceil(rect.width * sx));
       const h = Math.min(canvas.height - y0, Math.ceil(rect.height * sy));
       if (w <= 0 || h <= 0) return 0;

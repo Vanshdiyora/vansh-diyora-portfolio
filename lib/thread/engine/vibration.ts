@@ -63,6 +63,8 @@ export class Vibration {
   apply(out: Float32Array, ref: Float32Array, now: number, breakIndex: number): void {
     if (!this.isActive(now)) return;
     const t = now - this.start;
+    // Frame time can trail a trigger stamped mid-frame by a fraction of a frame.
+    if (t <= 0) return;
     const env = this.envelope(t);
     if (env <= 0) return;
     const d = this.duration;

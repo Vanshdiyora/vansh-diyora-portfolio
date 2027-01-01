@@ -271,7 +271,7 @@ lib/thread/engine/vibration.ts decaying standing-wave "pluck"
 lib/thread/engine/perf.ts      adaptive quality (0 full · 1 DPR≤1.5 · 2 DPR 1 + fewer constraint iterations)
 lib/thread/shapes/*.ts         pure document-space shape builders: textOutline, lissajous, knotChain,
                                hangingRail, timeline, envelope, signature, snapped, line/wave/rectBorder
-components/thread/ThreadRoot.tsx       mounts the fixed canvas, creates engine + director, colours from CSS vars
+components/thread/ThreadRoot.tsx       mounts the thread layer + canvas, creates engine + director, colours from CSS vars
 components/thread/director.ts          orders stations by document position; one scrubbed ScrollTrigger per neighbour pair blends shapes + physics
 components/thread/IntroController.tsx  first-visit loader → pluck → flow into the hero name (5 s fail-safe)
 components/thread/RevealController.tsx `[data-reveal]` fade/rise-in on scroll
@@ -326,8 +326,8 @@ Rules that apply to every station:
 - Other settings:
   - **Interaction:** `GRAB_RADIUS` and the touch constants in `engine/input.ts`.
   - **Sleep threshold:** `SETTLE_*` in `engine.ts`.
-  - **Point count:** `defaultPointCount()` uses 200 points below 768 px, 320 below 1280 px, and 400
-    otherwise.
+  - **Point count:** `defaultPointCount()` uses 320 points below 1280 px and 480 otherwise. Fewer
+    points make the tight shapes (skills knots, hero letters) visibly lumpy.
   - **Transition window:** `TRANSITION_*_VH` in `director.ts`.
 - **Colours** come from the CSS variables in `app/globals.css`, set separately for dark and light.
 
@@ -348,7 +348,9 @@ Rules that apply to every station:
 
 **Accessibility**
 - All content is semantic, server-rendered HTML and readable without JavaScript.
-- The canvas is `aria-hidden`, `position: fixed` and `pointer-events: none`, drawn **behind** text.
+- The canvas is `aria-hidden` and `pointer-events: none`, drawn **behind** text. It sits in a
+  clipped, document-tall layer and scrolls with the page (the engine moves it with a transform to
+  cover the viewport on each drawn frame), so the thread never lags the text during fast scrolling.
   The thread can only be grabbed when the press starts on empty space: links, buttons, form fields,
   cards and dialogs never grab it.
 - There is a skip link, a visible `:focus-visible` outline, full keyboard support, focus-trapped

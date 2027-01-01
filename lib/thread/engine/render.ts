@@ -5,10 +5,12 @@ import type { QualityLevel } from './perf';
  * Canvas 2D renderer for the thread.
  *
  * The path is built once per frame (quadratic segments through midpoints, in document
- * space under a −scroll transform) and stroked in up to three passes: wide glow, mid glow
- * and core. Ends fade with a radial `destination-out` eraser; the loader "needle" is a
- * radial gradient dot. Gradients are created once per colour change and positioned with
- * setTransform, so the frame path allocates nothing on the JS side.
+ * space under a −origin transform: the document position of the canvas' top-left corner,
+ * i.e. the scroll offset for a fixed canvas, snapped to whole device pixels) and stroked
+ * in up to three passes: wide glow, mid glow and core. Ends fade with a radial
+ * `destination-out` eraser; the loader "needle" is a radial gradient dot. Gradients are
+ * created once per colour change and positioned with setTransform, so the frame path
+ * allocates nothing on the JS side.
  */
 
 interface StrokePass {
@@ -23,10 +25,15 @@ const PASSES_FULL: readonly StrokePass[] = [
   { width: 1.7, alpha: 1, glow: false },
 ];
 
+/** Glow + core: the same three slots as PASSES_FULL with the mid glow faded out, so a quality change can crossfade. */
 const PASSES_LITE: readonly StrokePass[] = [
   { width: 5.5, alpha: 0.18, glow: true },
+  { width: 4, alpha: 0, glow: true },
   { width: 1.7, alpha: 1, glow: false },
 ];
+
+/** Seconds over which the stroke passes crossfade after a quality change (no visible snap in glow). */
+const QUALITY_FADE_SECONDS = 0.5;
 
 /** Device-pixel-ratio cap per quality level. */
 const DPR_CAP: readonly number[] = [2, 1.5, 1];
@@ -64,13 +71,23 @@ export class ThreadRenderer {
   private headGradient: CanvasGradient | null = null;
   private eraseGradient: CanvasGradient | null = null;
   private quality: QualityLevel = 0;
+  /** 0 = full passes … 1 = lite passes (crossfades toward the current quality level). */
+  private liteMix = 0;
   private pxW = 0;
   private pxH = 0;
   private sx = 1;
   private sy = 1;
+  /** Scroll offset of the current frame in whole device pixels (see render()). */
+  private offX = 0;
+  private offY = 0;
   private drawn = false;
+  /**
+   * Bumped whenever the same points would draw different pixels (size, colours, pass mix):
+   * a caller that skips redrawing an unchanged thread compares it.
+   */
+  revision = 0;
 
-  /** Canvas size in CSS px (the layout viewport for a fixed, inset-0 canvas). */
+  /** Canvas size in CSS px (the layout viewport for a fixed, inset-0 canvas; viewport + overscan in a scrolling layer). */
   cssW = 0;
   cssH = 0;
 
@@ -108,17 +125,39 @@ export class ThreadRenderer {
     this.buildGradients();
   }
 
+  /** Backing-store pixels per CSS px, vertically (for snapping the canvas position). */
+  get pixelScale(): number {
+    return this.sy;
+  }
+
   /** False when the browser could not provide a 2D context. */
   get available(): boolean {
     return this.ctx !== null;
   }
 
   setQuality(level: QualityLevel): void {
+    if (level !== this.quality) this.revision++;
     this.quality = level;
+  }
+
+  /** True while the stroke passes are still crossfading to the current quality level. */
+  get fading(): boolean {
+    return this.liteMix !== (this.quality === 0 ? 0 : 1);
+  }
+
+  /** Advance the quality crossfade by `dt` seconds. */
+  advance(dt: number): void {
+    const goal = this.quality === 0 ? 0 : 1;
+    const m = this.liteMix;
+    if (m === goal || !(dt > 0)) return;
+    const step = dt / QUALITY_FADE_SECONDS;
+    this.liteMix = goal > m ? Math.min(goal, m + step) : Math.max(goal, m - step);
+    this.revision++;
   }
 
   /** Read the canvas' CSS size + DPR and resize the backing store if needed. */
   measure(): void {
+    this.revision++;
     const w = this.canvas.clientWidth || window.innerWidth || 0;
     const h = this.canvas.clientHeight || window.innerHeight || 0;
     this.cssW = w;
@@ -142,6 +181,7 @@ export class ThreadRenderer {
   }
 
   setColors(colors: ThreadColors): void {
+    this.revision++;
     this.colors = colors;
     this.buildGradients();
   }
@@ -256,20 +296,14 @@ export class ThreadRenderer {
     this.endY = this.ptY;
   }
 
-  private stamp(
-    ctx: CanvasRenderingContext2D,
-    x: number,
-    y: number,
-    radius: number,
-    scrollX: number,
-    scrollY: number,
-  ): void {
-    ctx.setTransform(this.sx * radius, 0, 0, this.sy * radius, (x - scrollX) * this.sx, (y - scrollY) * this.sy);
+  private stamp(ctx: CanvasRenderingContext2D, x: number, y: number, radius: number): void {
+    ctx.setTransform(this.sx * radius, 0, 0, this.sy * radius, x * this.sx - this.offX, y * this.sy - this.offY);
     ctx.fillRect(-1, -1, 2, 2);
   }
 
   /**
-   * Draw positions `P` (document space, 2n).
+   * Draw positions `P` (document space, 2n) onto a canvas whose top-left corner sits at
+   * document position (scrollX, scrollY) — the scroll offset for a fixed canvas.
    * @param drawStart, drawEnd visible arc-length fractions (0..1)
    * @param head draw the bright needle dot at the drawing end
    * @param breakIndex segment breakIndex → +1 is not drawn (−1 = none)
@@ -340,7 +374,15 @@ export class ThreadRenderer {
 
     const sx = this.sx;
     const sy = this.sy;
-    ctx.setTransform(sx, 0, 0, sy, -scrollX * sx, -scrollY * sy);
+    // Translate by whole device pixels. A fractional offset (DPR 1.25 / 1.5, quality level 1,
+    // fractional scrollY) re-rasterises every antialiased edge differently on each scrolled
+    // pixel, so a resting thread shimmers while the page scrolls; a whole-pixel offset only
+    // shifts the same pixels. The position error is < 0.5 device px.
+    const offX = Math.round(scrollX * sx);
+    const offY = Math.round(scrollY * sy);
+    this.offX = offX;
+    this.offY = offY;
+    ctx.setTransform(sx, 0, 0, sy, -offX, -offY);
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
     ctx.beginPath();
@@ -359,21 +401,25 @@ export class ThreadRenderer {
     }
 
     const colors = this.colors;
-    const passes = this.quality === 0 ? PASSES_FULL : PASSES_LITE;
     const glowStrength = colors.glowStrength > 0 ? Math.min(1, colors.glowStrength) : 0;
-    for (let p = 0; p < passes.length; p++) {
-      const pass = passes[p];
-      if (pass.glow) {
+    const lm = this.liteMix;
+    const mix = lm * lm * (3 - 2 * lm);
+    for (let p = 0; p < PASSES_FULL.length; p++) {
+      const full = PASSES_FULL[p];
+      const lite = PASSES_LITE[p];
+      const alpha = full.alpha + (lite.alpha - full.alpha) * mix;
+      if (alpha <= 0.001) continue;
+      if (full.glow) {
         if (glowStrength <= 0) continue;
         ctx.globalCompositeOperation = colors.additive ? 'lighter' : 'source-over';
-        ctx.globalAlpha = pass.alpha * glowStrength;
+        ctx.globalAlpha = alpha * glowStrength;
         ctx.strokeStyle = colors.glow;
       } else {
         ctx.globalCompositeOperation = 'source-over';
-        ctx.globalAlpha = pass.alpha;
+        ctx.globalAlpha = alpha;
         ctx.strokeStyle = colors.core;
       }
-      ctx.lineWidth = pass.width;
+      ctx.lineWidth = full.width + (lite.width - full.width) * mix;
       ctx.stroke();
     }
     this.drawn = true;
@@ -394,12 +440,12 @@ export class ThreadRenderer {
       ctx.fillStyle = erase;
       if (!closed) {
         // A visible end that sits on the cut gets the smaller "frayed" taper.
-        this.stamp(ctx, this.startX, this.startY, splits && !hasFirstPart ? rb : r, scrollX, scrollY);
-        if (!head) this.stamp(ctx, this.endX, this.endY, splits && !hasSecondPart ? rb : r, scrollX, scrollY);
+        this.stamp(ctx, this.startX, this.startY, splits && !hasFirstPart ? rb : r);
+        if (!head) this.stamp(ctx, this.endX, this.endY, splits && !hasSecondPart ? rb : r);
       }
       if (hasFirstPart && hasSecondPart) {
-        this.stamp(ctx, firstEndX, firstEndY, rb, scrollX, scrollY);
-        this.stamp(ctx, P[(b + 1) * 2], P[(b + 1) * 2 + 1], rb, scrollX, scrollY);
+        this.stamp(ctx, firstEndX, firstEndY, rb);
+        this.stamp(ctx, P[(b + 1) * 2], P[(b + 1) * 2 + 1], rb);
       }
     }
 
@@ -407,7 +453,7 @@ export class ThreadRenderer {
       ctx.globalCompositeOperation = colors.additive ? 'lighter' : 'source-over';
       ctx.globalAlpha = 1;
       ctx.fillStyle = this.headGradient;
-      this.stamp(ctx, this.endX, this.endY, HEAD_RADIUS, scrollX, scrollY);
+      this.stamp(ctx, this.endX, this.endY, HEAD_RADIUS);
     }
 
     ctx.globalCompositeOperation = 'source-over';

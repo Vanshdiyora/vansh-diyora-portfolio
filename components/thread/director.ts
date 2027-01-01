@@ -54,6 +54,22 @@ const FOLLOW_RATE = 6;
 const SETTLE_RATE = 1.7;
 /** Upper bound on the time step used for the progress chase (s). */
 const MAX_CHASE_DT = 1 / 20;
+/**
+ * The displayed progress follows its goal with a critically damped spring (no overshoot),
+ * so blends start and stop with continuous velocity instead of jumping to a fixed rate.
+ * Smoothing time (s) while scrolling, and while settling to the nearer station.
+ */
+const FOLLOW_SMOOTH = 0.045;
+const SETTLE_SMOOTH = 0.12;
+/** Speed caps for the spring (progress per second): the old linear rates, with headroom for the ease-out. */
+const FOLLOW_MAX_SPEED = FOLLOW_RATE;
+const SETTLE_MAX_SPEED = SETTLE_RATE * 2;
+/** A displayed-position gap larger than this many stations is not chased but morphed. */
+const JUMP_STATIONS = 1;
+const JUMP_MORPH_SECONDS = 0.6;
+/** The chase has arrived when it is this close to its goal and this slow. */
+const ARRIVE_EPS = 1e-4;
+const ARRIVE_SPEED = 1e-3;
 
 /** Dev-only diagnostics; production stays silent (the thread is decorative). */
 export function reportThreadError(message: string, error?: unknown): void {
@@ -131,10 +147,14 @@ export class ThreadDirector {
   private progress: Float64Array = new Float64Array(0);
   /** shown[i] = the progress the scene actually draws (chases `progress`, settles when idle). */
   private shown: Float64Array = new Float64Array(0);
+  /** Displayed page position: Σ shown (station index + blend progress) — what the chase moves. */
+  private shownPos = 0;
+  /** Its velocity (stations per second); the chase is a critically damped spring. */
+  private shownVel = 0;
   /** performance.now() of the last scroll-driven progress change. */
   private lastInputAt = -Infinity;
-  /** performance.now() of the previous progress chase step (0 = none yet). */
-  private lastChaseAt = 0;
+  /** Engine time (s) of the previous progress chase step (−1 = none yet). */
+  private lastChaseTime = -1;
   private idleTimerId: ReturnType<typeof setTimeout> | null = null;
   private triggers: ScrollTrigger[] = [];
 
@@ -162,6 +182,13 @@ export class ThreadDirector {
     this.viewportH = window.innerHeight;
 
     engine.setScene(this.scene);
+    // The engine clock keeps running while it sleeps: restart the chase clock on wake, so the
+    // first frame after a sleep never advances the blend by the whole idle gap.
+    this.cleanups.push(
+      engine.on('wake', () => {
+        this.lastChaseTime = -1;
+      }),
+    );
     this.listen();
 
     // First build waits two frames so stations mounting in the same React commit
@@ -258,6 +285,7 @@ export class ThreadDirector {
     this.active = [];
     this.progress = new Float64Array(0);
     this.shown = new Float64Array(0);
+    this.shownVel = 0;
   }
 
   /* ---------------------------------------------------------------- */
@@ -273,7 +301,7 @@ export class ThreadDirector {
       return;
     }
 
-    this.chase();
+    this.chase(ctx.time);
     const progress = this.shown;
     let k = -1;
     for (let i = count - 2; i >= 0; i--) {
@@ -331,41 +359,86 @@ export class ThreadDirector {
    * the nearer end (0 or 1) of any part-way blend once scrolling has been idle.
    * Allocation-free; keeps the engine awake until every value has arrived.
    */
-  private chase(): void {
+  private chase(time: number): void {
     const raw = this.progress;
     const shown = this.shown;
     const len = shown.length;
     const now = performance.now();
-    let dt = this.lastChaseAt > 0 ? (now - this.lastChaseAt) / 1000 : 0;
-    this.lastChaseAt = now;
+    // Engine frame time: evenly spaced and frozen while the tab is hidden.
+    let dt = this.lastChaseTime >= 0 ? time - this.lastChaseTime : 0;
+    this.lastChaseTime = time;
     if (!(dt > 0)) dt = 0;
     else if (dt > MAX_CHASE_DT) dt = MAX_CHASE_DT;
 
-    const reduced = this.engine.reducedMotion;
+    // One scalar for the whole page: station index + blend progress (Σ progress). Following
+    // it keeps the blends ordered, so the scene never switches to a transition that is
+    // still part-way (which made the target jump by whole stations).
+    let rawPos = 0;
+    for (let i = 0; i < len; i++) rawPos += raw[i] < 0 ? 0 : raw[i] > 1 ? 1 : raw[i];
     const scrolling = now - this.lastInputAt < SETTLE_IDLE_MS;
-    const step = (scrolling ? FOLLOW_RATE : SETTLE_RATE) * dt;
-    let moved = false;
-    let pending = false;
-    for (let i = 0; i < len; i++) {
-      const p = raw[i];
-      const goal = scrolling || reduced || p <= 0 || p >= 1 ? p : p < 0.5 ? 0 : 1;
-      const cur = shown[i];
-      if (cur === goal) continue;
-      let next: number;
-      if (reduced) {
+    let goal = rawPos;
+    if (!scrolling) {
+      const base = Math.floor(rawPos);
+      const frac = rawPos - base;
+      if (frac > 0) goal = base + (frac < 0.5 ? 0 : 1);
+    }
+
+    const cur = this.shownPos;
+    let next: number;
+    if (this.engine.reducedMotion) {
+      next = goal;
+      this.shownVel = 0;
+    } else if (Math.abs(goal - cur) > JUMP_STATIONS) {
+      // A jump across stations (scrollbar drag, programmatic scroll): morph straight there.
+      next = goal;
+      this.shownVel = 0;
+      this.engine.setScene(this.scene, { duration: JUMP_MORPH_SECONDS });
+    } else if (dt === 0) {
+      next = cur;
+    } else {
+      next = this.smoothDamp(cur, goal, scrolling ? FOLLOW_SMOOTH : SETTLE_SMOOTH, scrolling ? FOLLOW_MAX_SPEED : SETTLE_MAX_SPEED, dt);
+      if (Math.abs(goal - next) < ARRIVE_EPS && Math.abs(this.shownVel) < ARRIVE_SPEED) {
         next = goal;
-      } else {
-        const d = goal - cur;
-        next = d > step ? cur + step : d < -step ? cur - step : goal;
+        this.shownVel = 0;
       }
-      if (next !== cur) {
-        shown[i] = next;
+    }
+    this.shownPos = next;
+
+    let moved = false;
+    for (let i = 0; i < len; i++) {
+      const p = next - i;
+      const v = p <= 0 ? 0 : p >= 1 ? 1 : p;
+      if (shown[i] !== v) {
+        shown[i] = v;
         moved = true;
       }
-      if (next !== goal) pending = true;
     }
     if (moved) this.updatePhysics();
-    if (pending) this.engine.wake();
+    if (next !== goal || this.shownVel !== 0) this.engine.wake();
+  }
+
+  /**
+   * One step of a critically damped spring from `cur` toward `goal` (Game Programming
+   * Gems 4, "Critically Damped Ease-In/Ease-Out Smoothing"): continuous velocity, no
+   * overshoot, speed capped at `maxSpeed` per second. Updates shownVel.
+   */
+  private smoothDamp(cur: number, goal: number, smooth: number, maxSpeed: number, dt: number): number {
+    const omega = 2 / smooth;
+    const x = omega * dt;
+    const decay = 1 / (1 + x + 0.48 * x * x + 0.235 * x * x * x);
+    const maxChange = maxSpeed * smooth;
+    let change = cur - goal;
+    if (change > maxChange) change = maxChange;
+    else if (change < -maxChange) change = -maxChange;
+    const target = cur - change;
+    const temp = (this.shownVel + omega * change) * dt;
+    this.shownVel = (this.shownVel - omega * temp) * decay;
+    let next = target + (change + temp) * decay;
+    if (goal - cur > 0 === next > goal) {
+      next = goal;
+      this.shownVel = 0;
+    }
+    return next;
   }
 
   private writeShape(entry: Entry, ctx: FrameContext, out: Path): void {
@@ -468,6 +541,9 @@ export class ThreadDirector {
     // A fresh build lands on the scrubbed values (a page loaded or resized part-way
     // through a blend then settles like any other idle stop).
     this.shown.set(this.progress);
+    this.shownPos = 0;
+    for (let i = 0; i < this.shown.length; i++) this.shownPos += this.shown[i];
+    this.shownVel = 0;
     this.noteInput();
     this.layoutSignature = this.measureLayoutSignature();
     this.viewportW = window.innerWidth;

@@ -79,7 +79,18 @@ export type EngineEvent = 'frame' | 'settle' | 'wake' | 'quality';
 
 export interface ThreadEngineOptions {
   canvas: HTMLCanvasElement;
-  /** Number of points. Default chosen from viewport: <768px → 200, <1280px → 320, else 400. */
+  /**
+   * Optional overflow-clipped, document-height layer (position: absolute; top: 0) that
+   * holds `canvas` (position: absolute; a viewport tall plus an overscan band above and
+   * below). With a layer the canvas scrolls natively with the page: the engine sizes the
+   * layer to the document and moves the canvas (transform only) to cover the viewport on
+   * every drawn frame (the band shifted toward the scroll direction), so between
+   * main-thread frames the compositor keeps the thread glued to the content. A thread that
+   * has not changed is redrawn only when the canvas must move. Without a layer the canvas
+   * is expected to be position: fixed.
+   */
+  layer?: HTMLElement | null;
+  /** Number of points. Default chosen from viewport: <1280px → 320, else 480. */
   pointCount?: number;
   reducedMotion: boolean;
   colors: ThreadColors;

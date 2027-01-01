@@ -106,13 +106,38 @@ html.intro.intro-running [data-intro-hide] { animation: none; }
 /* Thread canvas                                                       */
 /* ------------------------------------------------------------------ */
 
-.thread-canvas {
-  position: fixed;
-  inset: 0;
+/*
+ * The thread scrolls WITH the page: a document-tall, clipped layer holds a canvas that is a
+ * viewport tall plus an overscan band above and below. The engine moves the canvas
+ * (transform only) to cover the viewport each time it draws, shifting the band toward the
+ * scroll direction while the page scrolls fast; between main-thread frames
+ * the compositor scrolls it together with the text, so the thread never trails the
+ * content during touch / momentum / wheel scrolling (a fixed canvas redrawn at the rAF's
+ * scrollY lags it by up to a frame or more). The canvas height uses vh (the large
+ * viewport on mobile), so showing / hiding the browser bars never resizes it.
+ */
+.thread-layer {
+  position: absolute;
+  top: 0;
+  left: 0;
   width: 100%;
-  height: 100%;
+  height: 100%; /* the engine sets the document height */
+  overflow: hidden;
+  overflow: clip;
+  contain: strict;
   pointer-events: none;
   z-index: var(--z-thread);
+}
+
+.thread-canvas {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: block;
+  width: 100%;
+  height: calc(100vh + 2 * min(25vh, 240px));
+  pointer-events: none;
+  will-change: transform;
 }
 
 html[data-thread-raised='true'] {

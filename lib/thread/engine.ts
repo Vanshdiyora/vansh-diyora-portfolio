@@ -36,16 +36,43 @@ const MIN_POINTS = 8;
 const MAX_POINTS = 2000;
 /** Float tolerance for the substep accumulator (keeps a steady 2 substeps per 60 Hz frame). */
 const ACC_EPSILON = 1e-6;
+/** Initial display-interval estimate (ms); refined from real frames, used for the first frame after a wake. */
+const DEFAULT_FRAME_MS = 1000 / 60;
+/** Frame intervals inside this range (ms) update the display-interval estimate. */
+const FRAME_MS_MIN = 4;
+const FRAME_MS_MAX = 50;
+/**
+ * Scrolling layer: the overscan band leads into the scroll direction by this much scroll
+ * (ms of the current scroll speed, up to the whole band). Between main-thread frames the
+ * compositor keeps scrolling the canvas; on a fast fling a centred band could run out, and
+ * the canvas edge would show for a frame.
+ */
+const BAND_LEAD_MS = 50;
+/** Per-frame decay of the lead once the scroll slows (fast attack, gentle release). */
+const BAND_LEAD_RELEASE = 0.15;
+/**
+ * Layer mode: an unchanged thread is not redrawn while the canvas sits within this
+ * fraction of the band from its ideal place (the pixels would be identical; the canvas
+ * scrolls with the page on its own).
+ */
+const PLACE_SLACK = 0.125;
+/** Points that moved less than this (CSS px) since the last drawn frame count as unchanged. */
+const REDRAW_EPS = 0.01;
 
 const EVENTS: readonly EngineEvent[] = ['frame', 'settle', 'wake', 'quality'];
 
 /**
- * Point count chosen from the viewport width: < 768 px → 200, < 1280 px → 320, else 400.
+ * Point count chosen from the viewport width: < 1280 px → 320, else 480.
  * Pass a width to compute it without touching `window` (e.g. on the server).
+ *
+ * The drawn curve is a quadratic spline guided by these points, so the count sets how round
+ * the tight shapes read: with 200 points a phone's skills knot chain (~5000 px) got about
+ * 17 points per knot and drew visibly lumpy lobes. 320 / 480 keep the knots, the hero name
+ * and mid-morph blends smooth for well under 0.2 ms of extra physics per frame.
  */
 export function defaultPointCount(viewportWidth?: number): number {
   const w = viewportWidth ?? (typeof window !== 'undefined' ? window.innerWidth : 1280);
-  return w < 768 ? 200 : w < 1280 ? 320 : 400;
+  return w < 1280 ? 320 : 480;
 }
 
 const qualityReaders = new WeakMap<ThreadEngineAPI, () => QualityLevel>();
@@ -71,15 +98,19 @@ const clampUnit = (v: number, fallback: number): number =>
   v === v ? (v < 0 ? 0 : v > 1 ? 1 : v) : fallback;
 
 /**
- * Create the Living Thread engine on `options.canvas` (expected to be CSS
- * `position: fixed; inset: 0; pointer-events: none`). Browser only — it reads `window`
- * when constructed. Nothing runs until `start()`.
+ * Create the Living Thread engine on `options.canvas` (CSS `pointer-events: none`; either
+ * `position: fixed; inset: 0`, or inside `options.layer` — see ThreadEngineOptions).
+ * Browser only — it reads `window` when constructed. Nothing runs until `start()`.
  *
  * Behaviour summary:
  *  - Document-space verlet physics (fixed 1/120 s substeps) pulls `n` points toward the
  *    active ShapeFn's targets; neighbour constraints use the target's own segment lengths.
- *  - Rendering: one Canvas 2D, translated by −scroll each frame, glow + core passes,
- *    DPR ≤ 2 scaled down by the adaptive quality level.
+ *  - Rendering: one Canvas 2D, glow + core passes, DPR ≤ 2 scaled down by the adaptive
+ *    quality level. A fixed canvas is translated by −scroll each frame; with
+ *    `options.layer` the canvas scrolls with the page and is moved (transform) to cover
+ *    the viewport whenever it is drawn, so it never trails compositor scrolling; its
+ *    overscan band leads into the scroll direction, and an unchanged thread is only
+ *    redrawn when the canvas has to move.
  *  - Interaction (window listeners): the mouse repels the thread; pressing on it grabs
  *    and plucks it; a finger flicks it while the page scrolls. Never blocks scrolling.
  *  - Sleeps once settled (emits 'settle'); scroll, resize, pointer/touch movement and
@@ -98,6 +129,8 @@ export function createThreadEngine(options: ThreadEngineOptions): ThreadEngineAP
   const n = resolvePointCount(options.pointCount);
   const reducedMotion = options.reducedMotion === true;
   const canvas = options.canvas;
+  /** Scrolling layer (see ThreadEngineOptions.layer); null = fixed canvas. */
+  const layer = options.layer instanceof HTMLElement ? options.layer : null;
 
   const physics = new ThreadPhysics(n);
   const targets = new TargetDriver(n, reducedMotion);
@@ -106,6 +139,8 @@ export function createThreadEngine(options: ThreadEngineOptions): ThreadEngineAP
   const perf = new PerfMonitor();
   /** What is drawn: interpolated physics state + vibration overlay (document space). */
   const rendered = new Float32Array(n * 2);
+  /** Layer mode: the positions last drawn (see drawIsCurrent). */
+  const drawnPos = new Float32Array(n * 2);
 
   const frameCtx: FrameContext = {
     vw: window.innerWidth,
@@ -130,6 +165,7 @@ export function createThreadEngine(options: ThreadEngineOptions): ThreadEngineAP
   let asleep = true;
   let raf = 0;
   let lastNow = 0;
+  let frameMs = DEFAULT_FRAME_MS;
   let clockReset = true;
   let acc = 0;
   let settleFrames = 0;
@@ -141,6 +177,20 @@ export function createThreadEngine(options: ThreadEngineOptions): ThreadEngineAP
   let drawEnd = 1;
   let drawHead = false;
   let resizeObserver: ResizeObserver | null = null;
+  // Scrolling-layer state: viewport height, document height, canvas origin (document px).
+  let viewportH = window.innerHeight;
+  let docH = -1;
+  let originY = Number.NaN;
+  // Band lead (document px, + = below the viewport) and the scroll it is measured from.
+  let bandLead = 0;
+  let leadScrollY = Number.NaN;
+  // What the last drawn layer-mode frame showed (see drawIsCurrent).
+  let drawnValid = false;
+  let drawnRevision = -1;
+  let drawnStart = 0;
+  let drawnEnd = 1;
+  let drawnHead = false;
+  let drawnBreak = -1;
 
   // Engine clock: seconds since start, frozen while stopped or hidden.
   const epoch = performance.now();
@@ -187,10 +237,12 @@ export function createThreadEngine(options: ThreadEngineOptions): ThreadEngineAP
 
   function refreshContext(now: number): void {
     frameCtx.vw = renderer.cssW || window.innerWidth;
-    frameCtx.vh = renderer.cssH || window.innerHeight;
+    frameCtx.vh = layer ? viewportH : renderer.cssH || window.innerHeight;
     frameCtx.scrollX = window.scrollX;
     frameCtx.scrollY = window.scrollY;
-    frameCtx.time = clockTime(now);
+    // Never runs backwards (setters and 'wake' stamp performance.now(); frames use the vsync time).
+    const time = clockTime(now);
+    if (time > frameCtx.time) frameCtx.time = time;
   }
 
   function syncInteraction(): void {
@@ -218,11 +270,120 @@ export function createThreadEngine(options: ThreadEngineOptions): ThreadEngineAP
   function sleep(): void {
     asleep = true;
     settleFrames = 0;
+    bandLead = 0;
     if (raf !== 0) {
       cancelAnimationFrame(raf);
       raf = 0;
     }
     emit('settle');
+  }
+
+  /** Layer mode, on resize only: viewport + document height; the layer spans the document. */
+  function measureLayer(): void {
+    if (!layer) return;
+    const root = document.documentElement;
+    viewportH = root.clientHeight || window.innerHeight;
+    // The root's own box: unlike scrollHeight it never includes the layer itself.
+    const h = Math.max(Math.ceil(root.offsetHeight), viewportH);
+    if (h !== docH) {
+      docH = h;
+      layer.style.height = `${h}px`;
+    }
+  }
+
+  /**
+   * Layer mode, once per frame: lead the overscan band into the scroll direction by
+   * BAND_LEAD_MS of the current scroll speed (at most the whole band). The lead follows a
+   * faster scroll or a reversal at once and eases back as the scroll slows, so one frame
+   * without new scroll input mid-fling does not re-centre the band. Moving the band is
+   * invisible: the canvas is redrawn for its new place in the same frame.
+   */
+  function updateBandLead(scrollY: number, dtMs: number, resumed: boolean): void {
+    const half = (renderer.cssH - viewportH) * 0.5;
+    let goal = 0;
+    if (!resumed && half > 0 && dtMs > 0 && leadScrollY === leadScrollY) {
+      goal = ((scrollY - leadScrollY) / dtMs) * BAND_LEAD_MS;
+      if (goal > half) goal = half;
+      else if (goal < -half) goal = -half;
+    }
+    leadScrollY = scrollY;
+    if (goal * bandLead < 0 || Math.abs(goal) >= Math.abs(bandLead)) bandLead = goal;
+    else bandLead += (goal - bandLead) * BAND_LEAD_RELEASE;
+  }
+
+  /**
+   * Layer mode: where the canvas should sit (document top): over the viewport with the
+   * overscan band split around it by the lead, kept inside the document.
+   */
+  function canvasSpot(scrollY: number): number {
+    const band = renderer.cssH - viewportH;
+    let y = band > 0 ? scrollY - band * 0.5 + bandLead : scrollY;
+    const maxY = docH - renderer.cssH;
+    if (y > maxY) y = maxY;
+    if (y < 0) y = 0;
+    return y;
+  }
+
+  /**
+   * Layer mode: move the canvas to `spot` (snapped to device pixels) and return its
+   * document top. Written in the same frame as the drawing, so position and pixels always
+   * commit together.
+   */
+  function placeCanvas(spot: number): number {
+    const s = renderer.pixelScale || 1;
+    const y = Math.round(spot * s) / s;
+    if (y !== originY) {
+      originY = y;
+      canvas.style.transform = `translate3d(0, ${y}px, 0)`;
+    }
+    return y;
+  }
+
+  /**
+   * Layer mode: true when drawing this frame would repaint the same pixels at (about) the
+   * same place — same points (within REDRAW_EPS), draw range, needle, cut and renderer
+   * state, and the canvas still within PLACE_SLACK of the band from `spot`. The canvas
+   * scrolls with the page on its own, so a resting thread is not re-rasterised on every
+   * scrolled frame; it is redrawn once the viewport has drifted that far through the band.
+   */
+  function drawIsCurrent(spot: number): boolean {
+    if (
+      !drawnValid ||
+      renderer.revision !== drawnRevision ||
+      drawStart !== drawnStart ||
+      drawEnd !== drawnEnd ||
+      drawHead !== drawnHead ||
+      physics.breakIndex !== drawnBreak
+    ) {
+      return false;
+    }
+    const slack = (renderer.cssH - viewportH) * PLACE_SLACK;
+    if (!(Math.abs(spot - originY) <= slack)) return false;
+    for (let i = 0; i < rendered.length; i++) {
+      const d = rendered[i] - drawnPos[i];
+      if (d > REDRAW_EPS || d < -REDRAW_EPS) return false;
+    }
+    return true;
+  }
+
+  /** Layer mode: remember what was just drawn (see drawIsCurrent). */
+  function noteDrawn(): void {
+    drawnPos.set(rendered);
+    drawnValid = true;
+    drawnRevision = renderer.revision;
+    drawnStart = drawStart;
+    drawnEnd = drawEnd;
+    drawnHead = drawHead;
+    drawnBreak = physics.breakIndex;
+  }
+
+  /**
+   * A morph starts from the current TARGETS (which the thread is already following), not
+   * from the positions: the spring force stays continuous, so a morph that starts — or
+   * retargets mid-flight — never jolts the thread's motion.
+   */
+  function morphOrigin(): Float32Array {
+    return physics.target;
   }
 
   function updateRepelRadius(): void {
@@ -231,17 +392,27 @@ export function createThreadEngine(options: ThreadEngineOptions): ThreadEngineAP
     repelRadius = BASE_REPEL_RADIUS * (scale < 0.7 ? 0.7 : scale > 1.2 ? 1.2 : scale);
   }
 
-  function tick(): void {
+  function tick(rafTs?: number): void {
     raf = 0;
     if (destroyed || !started || hidden) return;
 
-    const now = performance.now();
+    // Advance by the frame's vsync timestamp, not performance.now() inside the callback:
+    // frames are shown at evenly spaced vsyncs, and main-thread jitter in the callback time
+    // would otherwise turn into uneven steps (a long frame followed by a 2 ms one).
+    const wall = performance.now();
+    let now = rafTs !== undefined && rafTs > 0 && rafTs <= wall + 1 ? rafTs : wall;
+    if (now < lastNow) now = lastNow;
     let dtMs = now - lastNow;
     lastNow = now;
+    const resumed = clockReset;
     if (clockReset) {
       clockReset = false;
-      dtMs = 1000 / 60;
-      acc = 0;
+      // First frame after a wake or resume: advance by one display interval.
+      // `acc` (the sub-step remainder) is kept: zeroing it would move the interpolated
+      // frame back by up to one sub-step, a visible hitch when a tab resumes mid-motion.
+      dtMs = frameMs;
+    } else if (dtMs > FRAME_MS_MIN && dtMs < FRAME_MS_MAX) {
+      frameMs += (dtMs - frameMs) * 0.1;
     }
     if (!(dtMs >= 0)) dtMs = 0;
     const dt = Math.min(dtMs / 1000, MAX_FRAME_DT);
@@ -249,6 +420,7 @@ export function createThreadEngine(options: ThreadEngineOptions): ThreadEngineAP
     if (sizeDirty) {
       sizeDirty = false;
       renderer.measure();
+      measureLayer();
       updateRepelRadius();
     }
     refreshContext(now);
@@ -264,6 +436,7 @@ export function createThreadEngine(options: ThreadEngineOptions): ThreadEngineAP
       physics.targetMotion = 0;
     }
 
+    renderer.advance(dt);
     if (initialized) {
       physics.beginFrame();
       if (reducedMotion) {
@@ -292,17 +465,19 @@ export function createThreadEngine(options: ThreadEngineOptions): ThreadEngineAP
         for (let i = 0; i < rendered.length; i++) rendered[i] = prev[i] + (pos[i] - prev[i]) * alpha;
         vibration.apply(rendered, pos, frameCtx.time, physics.breakIndex);
       }
-      renderer.render(
-        rendered,
-        frameCtx.scrollX,
-        frameCtx.scrollY,
-        drawStart,
-        drawEnd,
-        drawHead,
-        physics.breakIndex,
-      );
+      if (!layer) {
+        renderer.render(rendered, frameCtx.scrollX, frameCtx.scrollY, drawStart, drawEnd, drawHead, physics.breakIndex);
+      } else {
+        updateBandLead(frameCtx.scrollY, dtMs, resumed);
+        const spot = canvasSpot(frameCtx.scrollY);
+        if (!drawIsCurrent(spot)) {
+          renderer.render(rendered, 0, placeCanvas(spot), drawStart, drawEnd, drawHead, physics.breakIndex);
+          noteDrawn();
+        }
+      }
     } else {
       renderer.clear();
+      drawnValid = false;
     }
 
     if (!reducedMotion && perf.sample(dtMs, now)) {
@@ -324,6 +499,7 @@ export function createThreadEngine(options: ThreadEngineOptions): ThreadEngineAP
     const time = frameCtx.time;
     const busy =
       sizeDirty ||
+      renderer.fading ||
       physics.targetMotion > TARGET_MOTION_EPS ||
       input.isDragging ||
       input.isTouching ||
@@ -382,6 +558,8 @@ export function createThreadEngine(options: ThreadEngineOptions): ThreadEngineAP
     if (typeof ResizeObserver !== 'undefined') {
       resizeObserver = new ResizeObserver(onResize);
       resizeObserver.observe(canvas);
+      // The layer spans the document: follow its height (content loading, route changes).
+      if (layer) resizeObserver.observe(document.documentElement);
     }
     updateClock();
     perf.ignoreUntilTime(performance.now() + STARTUP_GRACE_MS);
@@ -418,7 +596,7 @@ export function createThreadEngine(options: ThreadEngineOptions): ThreadEngineAP
 
     setScene(fn: ShapeFn, opts?: MorphOptions): void {
       if (destroyed || typeof fn !== 'function') return;
-      targets.setScene(fn, opts, clockTime(performance.now()), initialized ? physics.pos : null);
+      targets.setScene(fn, opts, clockTime(performance.now()), initialized ? morphOrigin() : null);
       wake();
     },
 
@@ -428,7 +606,7 @@ export function createThreadEngine(options: ThreadEngineOptions): ThreadEngineAP
         typeof fn === 'function' ? fn : null,
         opts,
         clockTime(performance.now()),
-        initialized ? physics.pos : null,
+        initialized ? morphOrigin() : null,
       );
       wake();
     },

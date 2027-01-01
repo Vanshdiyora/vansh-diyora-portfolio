@@ -75,6 +75,7 @@ export default function ThreadRoot({ children }: { children: ReactNode }) {
     try {
       engine = createThreadEngine({
         canvas,
+        layer: canvas.parentElement,
         reducedMotion,
         colors: readThreadColors(),
         noGrabSelector: NO_GRAB_SELECTOR,
@@ -112,7 +113,11 @@ export default function ThreadRoot({ children }: { children: ReactNode }) {
 
   return (
     <ThreadContext value={store}>
-      <canvas ref={canvasRef} className="thread-canvas" data-thread-canvas aria-hidden="true" />
+      {/* The layer scrolls with the page (see .thread-layer): the thread stays glued to the
+          content between frames instead of lagging a fixed canvas behind compositor scroll. */}
+      <div className="thread-layer" aria-hidden="true">
+        <canvas ref={canvasRef} className="thread-canvas" data-thread-canvas aria-hidden="true" />
+      </div>
       <IntroController />
       <RevealController />
       {children}
