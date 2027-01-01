@@ -2,7 +2,6 @@
 
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { ReactNode } from 'react';
-import { createThreadEngine } from '@/lib/thread/engine';
 import type { ThreadEngineAPI } from '@/lib/thread/types';
 import { watchThreadColors, readThreadColors } from './colors';
 import {
@@ -13,9 +12,11 @@ import {
   prefersReducedMotion,
   subscribeReducedMotion,
 } from './context';
-import { ThreadDirector, reportThreadError } from './director';
+import type { ThreadDirector } from './director';
 import IntroController from './IntroController';
 import RevealController from './RevealController';
+import { reportThreadError } from './report';
+import { installStationFactories } from './station-registry';
 
 /** Pointer-downs on interactive UI never grab the thread. */
 const NO_GRAB_SELECTOR = [
@@ -52,6 +53,22 @@ function canvasSupported(): boolean {
   }
 }
 
+/**
+ * The engine, director, stations and GSAP are code-split (./runtime) and fetched after
+ * hydration, so they never delay first paint or LCP. One shared promise: StrictMode's
+ * double effect and route changes reuse it.
+ */
+let runtimePromise: Promise<typeof import('./runtime')> | null = null;
+function loadRuntime(): Promise<typeof import('./runtime')> {
+  if (!runtimePromise) {
+    runtimePromise = import('./runtime').catch((err: unknown) => {
+      runtimePromise = null;
+      throw err;
+    });
+  }
+  return runtimePromise;
+}
+
 export default function ThreadRoot({ children }: { children: ReactNode }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [store] = useState(createThreadRuntimeStore);
@@ -71,43 +88,63 @@ export default function ThreadRoot({ children }: { children: ReactNode }) {
       return;
     }
 
-    let engine: ThreadEngineAPI;
-    try {
-      engine = createThreadEngine({
-        canvas,
-        layer: canvas.parentElement,
-        reducedMotion,
-        colors: readThreadColors(),
-        noGrabSelector: NO_GRAB_SELECTOR,
-      });
-    } catch (err) {
-      reportThreadError('engine could not be created', err);
-      store.set(UNSUPPORTED_RUNTIME);
-      return;
-    }
+    let cancelled = false;
+    let teardown: (() => void) | null = null;
 
-    let director: ThreadDirector;
-    try {
-      director = new ThreadDirector(engine);
-    } catch (err) {
-      reportThreadError('director could not be created', err);
-      engine.destroy();
-      store.set(UNSUPPORTED_RUNTIME);
-      return;
-    }
+    loadRuntime().then(
+      (runtime) => {
+        if (cancelled) return;
+        installStationFactories(runtime.STATION_FACTORIES);
 
-    // Every animated engine starts undrawn; the IntroController draws it in
-    // (loader on the first home visit, a quick continuity draw otherwise).
-    if (!reducedMotion) engine.setDrawRange(0, 0);
+        let engine: ThreadEngineAPI;
+        try {
+          engine = runtime.createThreadEngine({
+            canvas,
+            layer: canvas.parentElement,
+            reducedMotion,
+            colors: readThreadColors(),
+            noGrabSelector: NO_GRAB_SELECTOR,
+          });
+        } catch (err) {
+          reportThreadError('engine could not be created', err);
+          store.set(UNSUPPORTED_RUNTIME);
+          return;
+        }
 
-    const stopColors = watchThreadColors((colors) => engine.setColors(colors));
-    store.set({ engine, director, status: 'ready' });
+        let director: ThreadDirector;
+        try {
+          director = new runtime.ThreadDirector(engine);
+        } catch (err) {
+          reportThreadError('director could not be created', err);
+          engine.destroy();
+          store.set(UNSUPPORTED_RUNTIME);
+          return;
+        }
+
+        // Every animated engine starts undrawn; the IntroController draws it in
+        // (loader on the first home visit, a quick continuity draw otherwise).
+        if (!reducedMotion) engine.setDrawRange(0, 0);
+
+        const stopColors = watchThreadColors((colors) => engine.setColors(colors));
+        store.set({ engine, director, status: 'ready' });
+
+        teardown = () => {
+          stopColors();
+          store.set(PENDING_RUNTIME);
+          director.destroy();
+          engine.destroy();
+        };
+      },
+      (err: unknown) => {
+        reportThreadError('thread runtime failed to load', err);
+        if (!cancelled) store.set(UNSUPPORTED_RUNTIME);
+      },
+    );
 
     return () => {
-      stopColors();
-      store.set(PENDING_RUNTIME);
-      director.destroy();
-      engine.destroy();
+      cancelled = true;
+      teardown?.();
+      teardown = null;
     };
   }, [reducedMotion, store]);
 

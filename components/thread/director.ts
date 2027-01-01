@@ -9,6 +9,10 @@ import type {
   Station,
   ThreadEngineAPI,
 } from '@/lib/thread/types';
+import { reportThreadError } from './report';
+
+/** Re-exported for existing importers; new code imports it from './report' (no GSAP). */
+export { reportThreadError };
 
 /**
  * ThreadDirector — owns the thread's scene.
@@ -70,13 +74,6 @@ const JUMP_MORPH_SECONDS = 0.6;
 /** The chase has arrived when it is this close to its goal and this slow. */
 const ARRIVE_EPS = 1e-4;
 const ARRIVE_SPEED = 1e-3;
-
-/** Dev-only diagnostics; production stays silent (the thread is decorative). */
-export function reportThreadError(message: string, error?: unknown): void {
-  if (process.env.NODE_ENV !== 'production') {
-    console.error(`[thread] ${message}`, error);
-  }
-}
 
 interface Entry {
   readonly serial: number;

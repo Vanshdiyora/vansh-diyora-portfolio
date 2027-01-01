@@ -16,7 +16,6 @@ export function SiteHeader() {
         <Container className="flex h-full items-center justify-between gap-4">
           <Link
             href="/"
-            aria-label={`${profile.name} — home`}
             className="group inline-flex min-h-11 shrink-0 items-center gap-3"
           >
             <span
@@ -29,6 +28,8 @@ export function SiteHeader() {
             <span className="font-display text-[1.0625rem] leading-none tracking-[-0.01em] sm:text-lg">
               {profile.name}
             </span>
+            {/* Name from content (not aria-label) so the visible monogram never mismatches it (WCAG 2.5.3). */}
+            <span className="sr-only"> — home</span>
           </Link>
 
           <div className="flex items-center gap-1 lg:gap-3">

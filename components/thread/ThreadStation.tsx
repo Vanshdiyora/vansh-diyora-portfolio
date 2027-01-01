@@ -5,7 +5,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { StationKind } from '@/lib/thread/types';
 import { useThreadStation } from './hooks';
-import { STATION_FACTORIES } from './stations';
+import { stationFactory } from './station-registry';
 
 export default function ThreadStation({ kind }: { kind: StationKind }) {
   const markerRef = useRef<HTMLSpanElement>(null);
@@ -19,7 +19,7 @@ export default function ThreadStation({ kind }: { kind: StationKind }) {
     setReady(host !== null);
   }, []);
 
-  useThreadStation(sectionRef, STATION_FACTORIES[kind], [kind, ready]);
+  useThreadStation(sectionRef, stationFactory(kind), [kind, ready]);
 
   return <span ref={markerRef} hidden aria-hidden="true" data-thread-station={kind} />;
 }

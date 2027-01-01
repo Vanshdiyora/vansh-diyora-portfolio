@@ -2,15 +2,14 @@
 
 import { useEffect, useRef } from 'react';
 import type { CSSProperties } from 'react';
-import { gsap } from '@/lib/gsap';
 import { emit } from '@/lib/events';
 import { INTRO_SESSION_KEY } from '@/lib/boot-script';
 import { easeInOutCubic } from '@/lib/thread/geometry';
 import type { ShapeFn, ThreadEngineAPI } from '@/lib/thread/types';
 import { prefersReducedMotion, useThreadRuntime } from './context';
 import type { ThreadStatus } from './context';
-import { reportThreadError } from './director';
 import type { ThreadDirector } from './director';
+import { reportThreadError } from './report';
 
 /**
  * IntroController — the first home visit of a session.
@@ -175,7 +174,7 @@ class IntroSequence {
   private revealed = false;
   private finished = false;
   private lastPercent = -1;
-  private labelTween: gsap.core.Tween | null = null;
+  private labelTween: Animation | null = null;
   private readonly abort = new AbortController();
   private readonly root = document.documentElement;
   private readonly ui: IntroUi;
@@ -282,7 +281,7 @@ class IntroSequence {
   /** Unmount: finish immediately and drop the label without animating. */
   dispose(): void {
     this.finish();
-    this.labelTween?.kill();
+    this.labelTween?.cancel();
     this.labelTween = null;
     if (this.ui.label) this.ui.label.hidden = true;
     if (this.ui.status) this.ui.status.textContent = '';
@@ -406,28 +405,34 @@ class IntroSequence {
     if (value) value.textContent = '000';
     if (!label) return;
     label.hidden = false;
-    this.labelTween = gsap.fromTo(
-      label,
-      { opacity: 0 },
-      { opacity: 1, duration: 0.4, ease: 'power1.out', overwrite: true },
-    );
+    this.labelTween?.cancel();
+    this.labelTween = animateOpacity(label, 0, 1, 400);
   }
 
   private hideUi(): void {
     const { label, status } = this.ui;
     if (status) status.textContent = '';
     if (!label || label.hidden) return;
-    this.labelTween?.kill();
-    this.labelTween = gsap.to(label, {
-      opacity: 0,
-      duration: 0.45,
-      ease: 'power1.out',
-      overwrite: true,
-      onComplete: () => {
-        label.hidden = true;
-      },
-    });
+    const from = Number(getComputedStyle(label).opacity) || 0;
+    this.labelTween?.cancel();
+    const tween = animateOpacity(label, from, 0, 450);
+    this.labelTween = tween;
+    const hide = () => {
+      label.hidden = true;
+    };
+    if (tween) tween.onfinish = hide;
+    else hide();
   }
+}
+
+/** Opacity fade with the Web Animations API (power1.out); null where unsupported. */
+function animateOpacity(el: HTMLElement, from: number, to: number, ms: number): Animation | null {
+  el.style.opacity = String(to);
+  if (typeof el.animate !== 'function') return null;
+  return el.animate([{ opacity: from }, { opacity: to }], {
+    duration: ms,
+    easing: 'cubic-bezier(0.25, 0.46, 0.45, 0.94)',
+  });
 }
 
 /** Decide at mount whether the loader runs; returns the running sequence (or null). */
@@ -455,28 +460,27 @@ function beginIntro(ui: IntroUi): IntroSequence | null {
 
 /** Quick continuity draw-in (0 → 1 over 0.6 s) once the engine has started. */
 function drawIn(engine: ThreadEngineAPI, director: ThreadDirector): () => void {
-  const proxy = { value: 0 };
-  let tween: gsap.core.Tween | null = null;
+  let frameId = 0;
+  let started = false;
   let unsubscribe: (() => void) | null = null;
   let cancelled = false;
 
   const run = () => {
-    if (cancelled || tween) return;
+    if (cancelled || started) return;
+    started = true;
     unsubscribe?.();
     unsubscribe = null;
-    tween = gsap.to(proxy, {
-      value: 1,
-      duration: DRAW_IN_SECONDS,
-      ease: 'power2.out',
-      onUpdate: () => {
-        engine.setDrawRange(0, proxy.value);
-        engine.wake();
-      },
-      onComplete: () => {
-        engine.setDrawRange(0, 1);
-        engine.wake();
-      },
-    });
+    const t0 = performance.now();
+    const tick = (now: number) => {
+      frameId = 0;
+      if (cancelled) return;
+      const k = Math.min(1, (now - t0) / (DRAW_IN_SECONDS * 1000));
+      // power2.out
+      engine.setDrawRange(0, k >= 1 ? 1 : 1 - (1 - k) * (1 - k));
+      engine.wake();
+      if (k < 1) frameId = requestAnimationFrame(tick);
+    };
+    frameId = requestAnimationFrame(tick);
   };
 
   try {
@@ -494,8 +498,8 @@ function drawIn(engine: ThreadEngineAPI, director: ThreadDirector): () => void {
     cancelled = true;
     unsubscribe?.();
     unsubscribe = null;
-    tween?.kill();
-    tween = null;
+    if (frameId) cancelAnimationFrame(frameId);
+    frameId = 0;
   };
 }
 

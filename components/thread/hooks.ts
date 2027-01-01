@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef } from 'react';
 import type { DependencyList, RefObject } from 'react';
 import type { Station, StationFactory, ThreadEngineAPI } from '@/lib/thread/types';
 import { raiseThread, useThreadRuntime } from './context';
-import { reportThreadError } from './director';
+import { reportThreadError } from './report';
 
 export interface ThreadHandle {
   /** null until the engine has mounted (and always null without canvas support). */
